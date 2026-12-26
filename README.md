@@ -1,19 +1,18 @@
-# AI Generated
-# AI Generated
-# AI Generated 
+# bambusdk-go
+
 [![Go Report Card](https://goreportcard.com/badge/github.com/asfrm/bambusdk-go)](https://goreportcard.com/report/github.com/asfrm/bambusdk-go)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Go Reference](https://pkg.go.dev/badge/github.com/asfrm/bambusdk-go.svg)](https://pkg.go.dev/github.com/asfrm/bambusdk-go)
 
-bambusdk-go
+> AI Generated.
 
 Native Go implementation of the Bambu Lab 3D Printer API.
 
 > **Note:** This is a native Go implementation of the Bambu Lab printer API for controlling Bambu Lab 3D printers.
 
-## Current Version: v1.0.6
+## Current version [v1.1.0](https://github.com/asfrm/bambusdk-go/releases/tag/v1.1.0)
 
-latest changes - remove unsupported Firmware-related funcs
+This release adds cancellable transfers, explicit MQTT submission outcomes and optional device certificate verification.
 
 ### Supported Printers
 - **P1 Series**: P1P, P1S - not tested yet
