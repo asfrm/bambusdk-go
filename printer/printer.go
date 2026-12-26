@@ -4,6 +4,7 @@ package printer
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"image"
@@ -104,64 +105,38 @@ func NewPrinter(ipAddress, accessCode, serial string) *Printer {
 	}
 }
 
-// Connect connects to the printer (MQTT and Camera).
-// It automatically requests full state and waits for the first complete payload.
-// Returns an error if connection fails or times out waiting for data (10s timeout).
+// PrinterOption configures a printer before its first connection.
+type PrinterOption func(*Printer)
+
+// NewPrinterWithOptions creates a printer with optional device trust configuration.
+func NewPrinterWithOptions(ipAddress, accessCode, serial string, opts ...PrinterOption) *Printer {
+	printer := NewPrinter(ipAddress, accessCode, serial)
+	for _, opt := range opts {
+		opt(printer)
+	}
+	return printer
+}
+
+// WithDeviceTrust enables TLS certificate and identity verification.
+func WithDeviceTrust(roots *x509.CertPool, serverName string) PrinterOption {
+	return func(p *Printer) {
+		p.SetDeviceTrust(roots, serverName)
+	}
+}
+
+// SetDeviceTrust configures MQTT, FTPS and camera device verification. Call it before
+// using the printer. An empty serverName verifies against the printer address.
+func (p *Printer) SetDeviceTrust(roots *x509.CertPool, serverName string) {
+	p.MQTTClient = mqtt.NewPrinterMQTTClientWithOptions(p.IPAddress, p.AccessCode, p.Serial, "bblp", 8883, 60, 60, true, false, mqtt.WithDeviceTrust(roots, serverName))
+	p.FTPClient = ftp.NewPrinterFTPClient(p.IPAddress, p.AccessCode, "bblp", 990, ftp.WithDeviceTrust(roots, serverName))
+	p.CameraClient = camera.NewPrinterCamera(p.IPAddress, p.AccessCode, 6000, "bblp", camera.WithDeviceTrust(roots, serverName))
+}
+
+// Connect connects to the printer and requests its initial telemetry.
 func (p *Printer) Connect() error {
-	// Disable aggressive mode to avoid blocking on info requests
-	p.MQTTClient.SetPushallAggressive(false)
-
-	// Start MQTT client
-	if err := p.MQTTClient.Start(); err != nil {
-		return fmt.Errorf("failed to start MQTT client: %w", err)
-	}
-
-	// Wait for MQTT connection with timeout
-	timeout := time.After(10 * time.Second)
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-
-connectionLoop:
-	for {
-		select {
-		case <-timeout:
-			p.MQTTClient.Stop()
-			return fmt.Errorf("timeout waiting for MQTT connection")
-		case <-ticker.C:
-			if p.MQTTClient.IsConnected() {
-				break connectionLoop
-			}
-		}
-	}
-
-	// Wait for initial data payload
-	time.Sleep(300 * time.Millisecond)
-
-	// Request full state from printer
-	p.MQTTClient.RequestFullState()
-
-	// Wait for full state to arrive (check for key fields)
-	dataTimeout := time.After(5 * time.Second)
-	dataTicker := time.NewTicker(100 * time.Millisecond)
-	defer dataTicker.Stop()
-
-	for {
-		select {
-		case <-dataTimeout:
-			// Timeout but continue with whatever data we have
-			return nil
-		case <-dataTicker.C:
-			dump := p.MQTTClient.Dump()
-			if printData, ok := dump["print"].(map[string]any); ok {
-				// Check for key fields that indicate full state
-				if _, hasBed := printData["bed_temper"]; hasBed {
-					if _, hasAms := printData["ams"]; hasAms {
-						return nil // Full state received
-					}
-				}
-			}
-		}
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return p.ConnectWithContext(ctx)
 }
 
 // Disconnect disconnects from the printer.
@@ -189,64 +164,35 @@ func (p *Printer) DisconnectWithContext(ctx context.Context) error {
 	}
 }
 
-// ConnectWithContext connects to the printer with context support.
-// This allows cancellation and proper timeout handling.
+// ConnectWithContext connects to the printer and requests initial telemetry.
 func (p *Printer) ConnectWithContext(ctx context.Context) error {
-	// Disable aggressive mode to avoid blocking on info requests
-	p.MQTTClient.SetPushallAggressive(false)
-
-	// Start MQTT client
-	if err := p.MQTTClient.Start(); err != nil {
-		return fmt.Errorf("failed to start MQTT client: %w", err)
+	// Subscribe before requesting reports, including on automatic reconnect.
+	p.MQTTClient.SetPushallAggressive(true)
+	if err := p.MQTTClient.ConnectWithContext(ctx); err != nil {
+		return fmt.Errorf("failed to connect MQTT client: %w", err)
 	}
 
-	// Wait for MQTT connection with context timeout
-	connectionTicker := time.NewTicker(50 * time.Millisecond)
-	defer connectionTicker.Stop()
-
-connectionLoop:
+	// Older models may omit fields from the first report. Keep this wait
+	// bounded even when the caller provides no deadline.
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	for {
+		if data, ok := p.MQTTClient.Dump()["print"].(map[string]any); ok {
+			_, hasBed := data["bed_temper"]
+			_, hasAMS := data["ams"]
+			if hasBed && hasAMS {
+				return nil
+			}
+		}
 		select {
 		case <-ctx.Done():
 			p.MQTTClient.Stop()
-			return fmt.Errorf("connection cancelled: %w", ctx.Err())
-		case <-connectionTicker.C:
-			if p.MQTTClient.IsConnected() {
-				break connectionLoop
-			}
-		}
-	}
-
-	// Wait for initial data payload with context
-	select {
-	case <-ctx.Done():
-		p.MQTTClient.Stop()
-		return fmt.Errorf("initial data wait cancelled: %w", ctx.Err())
-	case <-time.After(300 * time.Millisecond):
-	}
-
-	// Request full state from printer
-	p.MQTTClient.RequestFullState()
-
-	// Wait for full state to arrive with context timeout
-	dataTicker := time.NewTicker(100 * time.Millisecond)
-	defer dataTicker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			// Timeout but continue with whatever data we have
+			return ctx.Err()
+		case <-timeout.C:
 			return nil
-		case <-dataTicker.C:
-			dump := p.MQTTClient.Dump()
-			if printData, ok := dump["print"].(map[string]any); ok {
-				// Check for key fields that indicate full state
-				if _, hasBed := printData["bed_temper"]; hasBed {
-					if _, hasAms := printData["ams"]; hasAms {
-						return nil // Full state received
-					}
-				}
-			}
+		case <-ticker.C:
 		}
 	}
 }
@@ -523,12 +469,17 @@ func (p *Printer) Gcode(gcode any, gcodeCheck bool) (bool, error) {
 
 // StartPrint starts printing a file already uploaded to the printer.
 func (p *Printer) StartPrint(filename string, plateNumber any, useAMS bool, amsMapping []int, skipObjects []int, flowCalibration bool) error {
-	return boolToError(p.MQTTClient.StartPrint3MF(filename, plateNumber, useAMS, amsMapping, skipObjects, flowCalibration, ""))
+	return p.StartPrintWithBedType(filename, plateNumber, useAMS, amsMapping, skipObjects, flowCalibration, "")
 }
 
 // StartPrintWithBedType starts printing a file with a specific bed type.
 func (p *Printer) StartPrintWithBedType(filename string, plateNumber any, useAMS bool, amsMapping []int, skipObjects []int, flowCalibration bool, bedType string) error {
-	return boolToError(p.MQTTClient.StartPrint3MF(filename, plateNumber, useAMS, amsMapping, skipObjects, flowCalibration, bedType))
+	return p.StartPrintWithBedTypeContext(context.Background(), filename, plateNumber, useAMS, amsMapping, skipObjects, flowCalibration, bedType)
+}
+
+// StartPrintWithBedTypeContext publishes a start command within ctx.
+func (p *Printer) StartPrintWithBedTypeContext(ctx context.Context, filename string, plateNumber any, useAMS bool, amsMapping []int, skipObjects []int, flowCalibration bool, bedType string) error {
+	return p.MQTTClient.StartPrint3MFWithContext(ctx, filename, plateNumber, useAMS, amsMapping, skipObjects, flowCalibration, bedType)
 }
 
 // SubmitPrintJob is the high-level method to upload a 3MF/Gcode file and start printing.
@@ -549,18 +500,18 @@ func (p *Printer) StartPrintWithBedType(filename string, plateNumber any, useAMS
 //
 // Returns the uploaded filename on success, or an error on failure.
 func (p *Printer) SubmitPrintJob(fileData io.Reader, filename string, plateNumber any, useAMS bool, amsMapping []int, flowCalibration bool, bedType string) (string, error) {
-	// Step 1: Upload file via FTP (lazy connection - auto-connects and disconnects)
-	uploadedPath, err := p.UploadFile(fileData, filename)
+	return p.SubmitPrintJobWithContext(context.Background(), fileData, filename, plateNumber, useAMS, amsMapping, flowCalibration, bedType)
+}
+
+// SubmitPrintJobWithContext uploads and then starts a print within ctx.
+func (p *Printer) SubmitPrintJobWithContext(ctx context.Context, fileData io.Reader, filename string, plateNumber any, useAMS bool, amsMapping []int, flowCalibration bool, bedType string) (string, error) {
+	uploadedPath, err := p.UploadFileWithContext(ctx, fileData, filename)
 	if err != nil {
 		return "", fmt.Errorf("failed to upload file: %w", err)
 	}
-
-	// Step 2: Trigger print via MQTT (FTP already disconnected)
-	success := p.MQTTClient.StartPrint3MF(uploadedPath, plateNumber, useAMS, amsMapping, nil, flowCalibration, bedType)
-	if !success {
-		return "", fmt.Errorf("failed to start print job")
+	if err := p.StartPrintWithBedTypeContext(ctx, uploadedPath, plateNumber, useAMS, amsMapping, nil, flowCalibration, bedType); err != nil {
+		return "", fmt.Errorf("failed to start print job: %w", err)
 	}
-
 	return uploadedPath, nil
 }
 
@@ -851,13 +802,12 @@ func (p *Printer) withFTP(fn func(*ftp.PrinterFTPClient) error) error {
 
 // UploadFile uploads a file to the printer via FTP (auto-connects/disconnects).
 func (p *Printer) UploadFile(file io.Reader, filename string) (string, error) {
-	var result string
-	err := p.withFTP(func(client *ftp.PrinterFTPClient) error {
-		var err error
-		result, err = client.UploadFile(file, filename)
-		return err
-	})
-	return result, err
+	return p.UploadFileWithContext(context.Background(), file, filename)
+}
+
+// UploadFileWithContext streams a file over FTPS within ctx.
+func (p *Printer) UploadFileWithContext(ctx context.Context, file io.Reader, filename string) (string, error) {
+	return p.FTPClient.UploadFileWithContext(ctx, file, filename)
 }
 
 // UploadFileFromPath uploads a file from disk to the printer (auto-connects/disconnects).

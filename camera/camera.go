@@ -3,6 +3,7 @@ package camera
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -58,7 +59,7 @@ type PrinterCamera struct {
 	stopChan  chan struct{}
 
 	// TLS configuration
-	skipTLSVerify bool
+	tlsConfig *tls.Config
 }
 
 // CameraOption is a function type for configuring camera client options.
@@ -69,7 +70,21 @@ type CameraOption func(*PrinterCamera)
 // Only use for testing or when you understand the security implications.
 func WithCameraInsecureSkipVerify(insecure bool) CameraOption {
 	return func(c *PrinterCamera) {
-		c.skipTLSVerify = insecure
+		c.tlsConfig.InsecureSkipVerify = insecure
+	}
+}
+
+// WithDeviceTrust enables certificate and identity verification for the camera.
+func WithDeviceTrust(roots *x509.CertPool, serverName string) CameraOption {
+	return func(c *PrinterCamera) {
+		c.tlsConfig.RootCAs = roots
+		if roots != nil {
+			c.tlsConfig.RootCAs = roots.Clone()
+		}
+		if serverName != "" {
+			c.tlsConfig.ServerName = serverName
+		}
+		c.tlsConfig.InsecureSkipVerify = false
 	}
 }
 
@@ -83,13 +98,13 @@ func NewPrinterCamera(hostname, accessCode string, port int, username string, op
 	}
 
 	c := &PrinterCamera{
-		username:      username,
-		accessCode:    accessCode,
-		hostname:      hostname,
-		port:          port,
-		alive:         false,
-		stopChan:      make(chan struct{}),
-		skipTLSVerify: true, // Default to insecure for backward compatibility
+		username:   username,
+		accessCode: accessCode,
+		hostname:   hostname,
+		port:       port,
+		alive:      false,
+		stopChan:   make(chan struct{}),
+		tlsConfig:  &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, ServerName: hostname},
 	}
 
 	// Apply options
@@ -255,11 +270,6 @@ func (c *PrinterCamera) retriever() {
 
 	const readChunkSize = 4096
 
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: c.skipTLSVerify,
-		MinVersion:         tls.VersionTLS12,
-	}
-
 	// Buffer pool for read chunks to reduce GC pressure
 	bufPool := sync.Pool{
 		New: func() any {
@@ -276,7 +286,7 @@ func (c *PrinterCamera) retriever() {
 			continue
 		}
 
-		tlsConn := tls.Client(conn, tlsConfig)
+		tlsConn := tls.Client(conn, c.tlsConfig)
 		err = tlsConn.Handshake()
 		if err != nil {
 			errorLog.Printf("TLS handshake error: %v", err)

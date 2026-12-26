@@ -2,7 +2,7 @@
 # AI Generated
 # AI Generated 
 [![Go Report Card](https://goreportcard.com/badge/github.com/asfrm/bambusdk-go)](https://goreportcard.com/report/github.com/asfrm/bambusdk-go)
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Go Reference](https://pkg.go.dev/badge/github.com/asfrm/bambusdk-go.svg)](https://pkg.go.dev/github.com/asfrm/bambusdk-go)
 
 bambusdk-go
@@ -24,6 +24,20 @@ latest changes - remove unsupported Firmware-related funcs
 - **Configurable TLS Verification** - Enable certificate verification for production use
 - **FTP Path Sanitization** - Automatic protection against path traversal attacks
 - **Input Validation** - AMS/tray ID range validation (0-3)
+
+For verified device connections, obtain the printer's certificate or issuing
+CA from a trusted source and add it to an `x509.CertPool`. Pass the pool to
+`printer.NewPrinterWithOptions(address, accessCode, serial,
+printer.WithDeviceTrust(roots, serverName))`. The server name must match a
+certificate identity. Leave it empty to verify against the address. This
+setting applies to MQTT, FTPS and the camera connection. The legacy
+constructor retains its original TLS behavior for existing installations.
+
+`SubmitPrintJobWithContext` uses `textured_plate` for an empty bed type. Pass
+the actual bed type when it differs. A successful MQTT publish reports
+transport submission. Check printer telemetry for the device's response.
+When an error wraps `mqtt.ErrPublishUncertain`, reconcile the device state
+before sending another start.
 
 ### Performance
 - **Streaming FTP Uploads** - No more memory buffering for large files
@@ -436,7 +450,7 @@ bambusdk-go/
 
 ## License
 
-This project is licensed under the GNU GPL v3.0. See the LICENSE file for details.
+See the [MIT license](LICENSE) for this revision.
 
 ## Credits
 

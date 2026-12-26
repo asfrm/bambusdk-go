@@ -2,16 +2,23 @@
 package mqtt
 
 import (
+	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
+	"net"
+	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -109,12 +116,15 @@ type PrinterMQTTClient struct {
 	port          int
 	timeout       int
 
-	client       mqtt.Client
+	session      *mqttSession
+	noReconnect  bool
+	connectSlot  chan struct{}
 	commandTopic string
 
 	mu                sync.RWMutex
 	data              map[string]any
 	lastUpdate        int64
+	lastAMS           time.Time
 	pushallTimeout    int
 	pushallAggressive bool
 
@@ -122,8 +132,7 @@ type PrinterMQTTClient struct {
 	strict      bool
 	printerType printerinfo.PrinterType
 
-	connected bool
-	ready     bool
+	ready bool
 
 	// Callback system for state updates
 	onUpdateCallback StateUpdateCallback
@@ -136,7 +145,7 @@ type PrinterMQTTClient struct {
 	lastCommandSent time.Time
 
 	// TLS configuration
-	skipTLSVerify bool
+	tlsConfig *tls.Config
 }
 
 // MQTTClientOption is a function type for configuring MQTT client options.
@@ -147,7 +156,7 @@ type MQTTClientOption func(*PrinterMQTTClient)
 // Only use for testing or when you understand the security implications.
 func WithTLSInsecureSkipVerify(insecure bool) MQTTClientOption {
 	return func(c *PrinterMQTTClient) {
-		c.skipTLSVerify = insecure
+		c.tlsConfig.InsecureSkipVerify = insecure
 	}
 }
 
@@ -197,7 +206,8 @@ func NewPrinterMQTTClientWithOptions(hostname, access, printerSerial string, use
 		printerType:       printerinfo.PrinterTypeUnknown,
 		updateChannel:     make(chan struct{}, 10),
 		commandTimeout:    5 * time.Second,
-		skipTLSVerify:     true,
+		connectSlot:       make(chan struct{}, 1),
+		tlsConfig:         &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
 	}
 
 	// Apply options
@@ -205,35 +215,85 @@ func NewPrinterMQTTClientWithOptions(hostname, access, printerSerial string, use
 		opt(c)
 	}
 
-	clientOpts := mqtt.NewClientOptions()
-	clientOpts.AddBroker(fmt.Sprintf("tls://%s:%d", hostname, port))
-	clientOpts.SetUsername(username)
-	clientOpts.SetPassword(access)
-	clientOpts.SetClientID(printerSerial)
-	clientOpts.SetAutoReconnect(true)
-	clientOpts.SetConnectRetry(true)
-	clientOpts.SetConnectRetryInterval(5 * time.Second)
-	clientOpts.SetConnectionLostHandler(c.onConnectionLost)
-	clientOpts.SetOnConnectHandler(c.onConnect)
-	clientOpts.SetDefaultPublishHandler(c.onMessage)
-
-	// TLS configuration with configurable verification
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: c.skipTLSVerify,
-		MinVersion:         tls.VersionTLS12,
-	}
-	clientOpts.SetTLSConfig(tlsConfig)
-
-	c.client = mqtt.NewClient(clientOpts)
-
 	return c
 }
 
-// IsConnected checks if the MQTT client is connected.
-func (c *PrinterMQTTClient) IsConnected() bool {
+// WithDeviceTrust enables certificate and identity verification for MQTT.
+func WithDeviceTrust(roots *x509.CertPool, serverName string) MQTTClientOption {
+	return func(c *PrinterMQTTClient) {
+		c.tlsConfig.RootCAs = roots
+		if roots != nil {
+			c.tlsConfig.RootCAs = roots.Clone()
+		}
+		c.tlsConfig.ServerName = serverName
+		c.tlsConfig.InsecureSkipVerify = false
+	}
+}
+
+type mqttSession struct {
+	client     mqtt.Client
+	cancel     context.CancelFunc
+	generation atomic.Uint64
+}
+
+func (c *PrinterMQTTClient) newSession() *mqttSession {
+	ctx, cancel := context.WithCancel(context.Background()) // #nosec G118 -- stopSession cancels the connection lifetime, including reconnects.
+	session := &mqttSession{cancel: cancel}
+	options := mqtt.NewClientOptions()
+	options.AddBroker("tls://" + net.JoinHostPort(c.hostname, strconv.Itoa(c.port)))
+	options.SetUsername(c.username)
+	options.SetPassword(c.access)
+	options.SetClientID(c.printerSerial)
+	options.SetAutoReconnect(!c.noReconnect)
+	options.SetConnectTimeout(time.Duration(c.timeout) * time.Second)
+	options.SetWriteTimeout(c.commandTimeout)
+	options.SetConnectionLostHandler(c.onConnectionLost)
+	options.SetOnConnectHandler(c.onConnect)
+	options.SetDefaultPublishHandler(c.onMessage)
+	options.SetCustomOpenConnectionFn(func(broker *url.URL, _ mqtt.ClientOptions) (net.Conn, error) {
+		dialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: time.Duration(c.timeout) * time.Second},
+			Config:    c.tlsConfig,
+		}
+		conn, err := dialer.DialContext(ctx, "tcp", broker.Host)
+		if err != nil {
+			return nil, err
+		}
+		session.generation.Add(1)
+		return &sessionConn{Conn: conn, stop: context.AfterFunc(ctx, func() { _ = conn.Close() })}, nil
+	})
+	session.client = mqtt.NewClient(options)
+	return session
+}
+
+type sessionConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *sessionConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
+
+func (c *PrinterMQTTClient) currentSession() *mqttSession {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.client.IsConnected()
+	return c.session
+}
+
+// SetAutoReconnect configures the next MQTT session. A caller that owns session
+// replacement can disable reconnects to keep pending writes on one connection.
+func (c *PrinterMQTTClient) SetAutoReconnect(enabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.noReconnect = !enabled
+}
+
+// IsConnected checks whether the MQTT transport is open.
+func (c *PrinterMQTTClient) IsConnected() bool {
+	session := c.currentSession()
+	return session != nil && session.client.IsConnectionOpen()
 }
 
 // Ready checks if the client has received data.
@@ -292,66 +352,103 @@ func (c *PrinterMQTTClient) triggerUpdateCallbacks() {
 
 // Connect connects to the MQTT server.
 func (c *PrinterMQTTClient) Connect() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.timeout)*time.Second)
+	defer cancel()
+	return c.ConnectWithContext(ctx)
+}
 
-	token := c.client.Connect()
-	if token.Wait() && token.Error() != nil {
-		errorLog.Printf("Connection failed: %v", token.Error())
-		return token.Error()
+// ConnectWithContext cancels dialing, TLS and MQTT negotiation if ctx ends.
+func (c *PrinterMQTTClient) ConnectWithContext(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case c.connectSlot <- struct{}{}:
+	}
+	defer func() { <-c.connectSlot }()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	infoLog.Println("Connected successfully")
+	c.mu.Lock()
+	session := c.session
+	if session != nil {
+		c.mu.Unlock()
+		if session.client.IsConnectionOpen() {
+			return nil
+		}
+		return mqtt.ErrNotConnected
+	}
+	session = c.newSession()
+	c.session = session
+	c.mu.Unlock()
+	stop := context.AfterFunc(ctx, session.cancel)
+	token := session.client.Connect()
+	select {
+	case <-token.Done():
+	case <-ctx.Done():
+	}
+	if !stop() || ctx.Err() != nil {
+		c.stopSession(session)
+		return ctx.Err()
+	}
+	if err := token.Error(); err != nil {
+		c.stopSession(session)
+		return err
+	}
+	if c.currentSession() != session {
+		return mqtt.ErrNotConnected
+	}
 	return nil
 }
 
 // Start starts the MQTT client loop.
 func (c *PrinterMQTTClient) Start() error {
-	if !c.client.IsConnected() {
-		if err := c.Connect(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return c.Connect()
 }
 
 // Stop stops the MQTT client.
 func (c *PrinterMQTTClient) Stop() {
-	// Disconnect in a goroutine to avoid blocking
-	done := make(chan struct{})
-	go func() {
-		c.client.Disconnect(100)
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		// Disconnect completed successfully
-	case <-time.After(500 * time.Millisecond):
-		// Timeout, but continue anyway - disconnect is best-effort
-		warnLog.Println("MQTT disconnect timeout, continuing...")
+	if session := c.currentSession(); session != nil {
+		c.stopSession(session)
 	}
+}
 
+func (c *PrinterMQTTClient) stopSession(session *mqttSession) {
 	c.mu.Lock()
-	c.connected = false
+	if c.session != session {
+		c.mu.Unlock()
+		return
+	}
+	session.cancel()
+	c.session = nil
+	c.data = make(map[string]any)
+	c.ready = false
+	c.lastAMS = time.Time{}
+	c.amsHub = ams.NewAMSHub()
 	c.mu.Unlock()
-	infoLog.Println("MQTT client stopped")
+	// The lifetime context closes or bars all sockets immediately. Paho can
+	// finish cleaning up its connection and workers independently.
+	go session.client.Disconnect(0)
 }
 
 // onConnect is called when connected to MQTT.
 func (c *PrinterMQTTClient) onConnect(client mqtt.Client) {
-	c.mu.Lock()
-	c.connected = true
-	c.mu.Unlock()
-
 	infoLog.Println("Connected to MQTT server")
-
-	// Subscribe to report topic
 	reportTopic := fmt.Sprintf("device/%s/report", c.printerSerial)
 	token := client.Subscribe(reportTopic, 1, nil)
-	token.Wait()
+	if !token.WaitTimeout(c.commandTimeout) {
+		warnLog.Println("Timed out subscribing to printer reports")
+		return
+	}
+	if err := token.Error(); err != nil {
+		errorLog.Printf("Failed to subscribe to printer reports: %v", err)
+		return
+	}
 
-	if c.pushallAggressive {
+	c.mu.RLock()
+	aggressive := c.pushallAggressive && c.session != nil && c.session.client == client
+	c.mu.RUnlock()
+	if aggressive {
 		c.pushall()
 	}
 
@@ -361,7 +458,12 @@ func (c *PrinterMQTTClient) onConnect(client mqtt.Client) {
 // onConnectionLost is called when connection is lost.
 func (c *PrinterMQTTClient) onConnectionLost(client mqtt.Client, err error) {
 	c.mu.Lock()
-	c.connected = false
+	if c.session != nil && c.session.client == client {
+		c.data = make(map[string]any)
+		c.ready = false
+		c.lastAMS = time.Time{}
+		c.amsHub = ams.NewAMSHub()
+	}
 	c.mu.Unlock()
 	errorLog.Printf("Connection lost: %v", err)
 }
@@ -374,23 +476,36 @@ func (c *PrinterMQTTClient) onMessage(client mqtt.Client, msg mqtt.Message) {
 		return
 	}
 
-	c.manualUpdate(doc)
+	c.updateReport(client, doc)
 }
 
-// manualUpdate updates internal data from received message.
-func (c *PrinterMQTTClient) manualUpdate(doc map[string]any) {
+// updateReport merges a report into the current session snapshot.
+func (c *PrinterMQTTClient) updateReport(client mqtt.Client, doc map[string]any) {
 	c.mu.Lock()
+	if client != nil && (c.session == nil || c.session.client != client) {
+		c.mu.Unlock()
+		return
+	}
 
+	report, _ := doc["print"].(map[string]any)
+	if raw, exists := report["ams"]; exists {
+		c.lastAMS = time.Time{}
+		info, valid := raw.(map[string]any)
+		c.amsHub = parseAMSHub(info)
+		if valid {
+			c.lastAMS = time.Now()
+		}
+	}
 	for k, v := range doc {
 		if existing, ok := c.data[k]; ok {
 			if existingMap, ok := existing.(map[string]any); ok {
 				if newMap, ok := v.(map[string]any); ok {
-					maps.Copy(existingMap, newMap)
+					maps.Copy(existingMap, cloneReportValue(newMap).(map[string]any))
 					continue
 				}
 			}
 		}
-		c.data[k] = v
+		c.data[k] = cloneReportValue(v)
 	}
 
 	c.ready = true
@@ -407,7 +522,7 @@ func (c *PrinterMQTTClient) getPrintValue(key string, defaultValue any) any {
 
 	if printData, ok := c.data["print"].(map[string]any); ok {
 		if val, ok := printData[key]; ok {
-			return val
+			return cloneReportValue(val)
 		}
 	}
 	return defaultValue
@@ -504,56 +619,107 @@ func (c *PrinterMQTTClient) getPrintMap() map[string]any {
 	defer c.mu.RUnlock()
 
 	if printData, ok := c.data["print"].(map[string]any); ok {
-		return printData
+		return cloneReportValue(printData).(map[string]any)
 	}
 	return nil
 }
 
-// publishCommand publishes a command to the MQTT server.
+// ErrPublishUncertain means the command was handed to the MQTT transport
+// and its delivery cannot be determined. Do not retry a start automatically.
+var ErrPublishUncertain = errors.New("MQTT publish outcome is uncertain")
+
 func (c *PrinterMQTTClient) publishCommand(payload map[string]any) bool {
-	if !c.client.IsConnected() {
-		errorLog.Println("Not connected to MQTT server")
+	if err := c.publishCommandWithContext(context.Background(), payload); err != nil {
+		errorLog.Printf("Command publish error: %v", err)
 		return false
 	}
-
-	jsonData, err := json.Marshal(payload)
-	if err != nil {
-		errorLog.Printf("Failed to marshal payload: %v", err)
-		return false
-	}
-
-	// Use QoS 0 (fire-and-forget) to avoid waiting for ACK.
-	// The A1 Mini often doesn't send MQTT-level ACKs, but may still respond with data in the report topic.
-	// NOTE: QoS 0 means commands may be silently lost on network failures.
-	token := c.client.Publish(c.commandTopic, 0, false, jsonData)
-
-	// Wait briefly to catch immediate network errors (not full ACK)
-	if !token.WaitTimeout(500 * time.Millisecond) {
-		if err := token.Error(); err != nil {
-			errorLog.Printf("Command publish error: %v", err)
-			return false
-		}
-	}
-
-	// Record timestamp after successful publish to correlate with data receipts
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.lastCommandSent = time.Now()
 	return true
 }
 
-// pushall forces a full state update from the printer.
+func (c *PrinterMQTTClient) publishCommandWithContext(ctx context.Context, payload map[string]any) error {
+	ctx, cancel := context.WithTimeout(ctx, c.commandTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	session := c.currentSession()
+	if session == nil {
+		return mqtt.ErrNotConnected
+	}
+	generation := session.generation.Load()
+	if !session.client.IsConnectionOpen() {
+		return mqtt.ErrNotConnected
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	// Paho can block inside Publish before returning its token. Retiring this
+	// session on cancellation prevents queued work from using a later socket.
+	result := make(chan error, 1)
+	const (
+		pending = iota
+		handedOff
+		cancelled
+	)
+	var state atomic.Int32
+	go func() {
+		if ctx.Err() != nil || !state.CompareAndSwap(pending, handedOff) {
+			return
+		}
+		token := session.client.Publish(c.commandTopic, 0, false, data)
+		select {
+		case <-token.Done():
+			result <- token.Error()
+		case <-ctx.Done():
+		}
+	}()
+	select {
+	case err = <-result:
+	case <-ctx.Done():
+		if state.CompareAndSwap(pending, cancelled) {
+			return ctx.Err()
+		}
+		select {
+		case err = <-result:
+		default:
+			c.stopSession(session)
+			return fmt.Errorf("%w: %w", ErrPublishUncertain, ctx.Err())
+		}
+	}
+
+	if err != nil {
+		if errors.Is(err, mqtt.ErrNotConnected) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", ErrPublishUncertain, err)
+	}
+	// Paho can return a successful QoS 0 token while reconnecting without
+	// sending the packet. Only confirm completion on the original connection.
+	if !session.client.IsConnectionOpen() || session.generation.Load() != generation {
+		return fmt.Errorf("%w: %w", ErrPublishUncertain, mqtt.ErrNotConnected)
+	}
+	c.mu.Lock()
+	c.lastCommandSent = time.Now()
+	c.mu.Unlock()
+	return nil
+}
+
 func (c *PrinterMQTTClient) pushall() bool {
-	return c.publishCommand(map[string]any{
-		"pushing": map[string]any{
-			"command": "pushall",
-		},
-	})
+	return c.RequestFullStateWithContext(context.Background()) == nil
 }
 
 // RequestFullState requests a full state update from the printer.
 func (c *PrinterMQTTClient) RequestFullState() bool {
 	return c.pushall()
+}
+
+// RequestFullStateWithContext requests full telemetry within ctx.
+func (c *PrinterMQTTClient) RequestFullStateWithContext(ctx context.Context) error {
+	return c.publishCommandWithContext(ctx, map[string]any{
+		"pushing": map[string]any{"command": "pushall"},
+	})
 }
 
 // GetLastPrintPercentage gets the print completion percentage.
@@ -610,20 +776,12 @@ func (c *PrinterMQTTClient) GetLightState() string {
 
 // TurnLightOn turns on the printer light.
 func (c *PrinterMQTTClient) TurnLightOn() bool {
-	return c.publishCommand(map[string]any{
-		"system": map[string]any{
-			"led_mode": "on",
-		},
-	})
+	return c.SendControlWithContext(context.Background(), "light_on") == nil
 }
 
 // TurnLightOff turns off the printer light.
 func (c *PrinterMQTTClient) TurnLightOff() bool {
-	return c.publishCommand(map[string]any{
-		"system": map[string]any{
-			"led_mode": "off",
-		},
-	})
+	return c.SendControlWithContext(context.Background(), "light_off") == nil
 }
 
 // GetBedTemperature gets the bed temperature.
@@ -707,9 +865,27 @@ func (c *PrinterMQTTClient) Dump() map[string]any {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	result := make(map[string]any)
-	maps.Copy(result, c.data)
-	return result
+	return cloneReportValue(c.data).(map[string]any)
+}
+
+// Report values come from JSON and may contain maps nested in slices.
+func cloneReportValue(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		clone := make(map[string]any, len(value))
+		for key, element := range value {
+			clone[key] = cloneReportValue(element)
+		}
+		return clone
+	case []any:
+		clone := make([]any, len(value))
+		for i, element := range value {
+			clone[i] = cloneReportValue(element)
+		}
+		return clone
+	default:
+		return value
+	}
 }
 
 // isValidGcode checks if a line is a valid G-code command.
@@ -747,7 +923,11 @@ func isValidGcode(line string) bool {
 
 // sendGcodeLine sends a single G-code line.
 func (c *PrinterMQTTClient) sendGcodeLine(gcodeCommand string) bool {
-	return c.publishCommand(map[string]any{
+	return c.sendGcodeLineWithContext(context.Background(), gcodeCommand) == nil
+}
+
+func (c *PrinterMQTTClient) sendGcodeLineWithContext(ctx context.Context, gcodeCommand string) error {
+	return c.publishCommandWithContext(ctx, map[string]any{
 		"print": map[string]any{
 			"sequence_id": "0",
 			"command":     "gcode_line",
@@ -895,6 +1075,15 @@ func (c *PrinterMQTTClient) SetChamberFanSpeedInt(speed int) bool {
 //   - flowCalibration: Whether to enable flow calibration
 //   - bedType: Bed type string (e.g., "textured_plate", "smooth_plate")
 func (c *PrinterMQTTClient) StartPrint3MF(filename string, plateNumber any, useAMS bool, amsMapping []int, skipObjects []int, flowCalibration bool, bedType string) bool {
+	if err := c.StartPrint3MFWithContext(context.Background(), filename, plateNumber, useAMS, amsMapping, skipObjects, flowCalibration, bedType); err != nil {
+		errorLog.Printf("Print start publish error: %v", err)
+		return false
+	}
+	return true
+}
+
+// StartPrint3MFWithContext publishes the print start within ctx.
+func (c *PrinterMQTTClient) StartPrint3MFWithContext(ctx context.Context, filename string, plateNumber any, useAMS bool, amsMapping []int, skipObjects []int, flowCalibration bool, bedType string) error {
 	var plateLocation string
 
 	switch pn := plateNumber.(type) {
@@ -933,40 +1122,43 @@ func (c *PrinterMQTTClient) StartPrint3MF(filename string, plateNumber any, useA
 		}
 	}
 
-	return c.publishCommand(payload)
+	return c.publishCommandWithContext(ctx, payload)
 }
 
 // StopPrint stops the current print.
 func (c *PrinterMQTTClient) StopPrint() bool {
-	return c.publishCommand(map[string]any{
-		"print": map[string]any{
-			"command": "stop",
-		},
-	})
+	return c.SendControlWithContext(context.Background(), "stop") == nil
 }
 
 // PausePrint pauses the current print.
 func (c *PrinterMQTTClient) PausePrint() bool {
-	if c.GetPrinterState() == states.GcodeStatePause {
-		return true
-	}
-	return c.publishCommand(map[string]any{
-		"print": map[string]any{
-			"command": "pause",
-		},
-	})
+	return c.SendControlWithContext(context.Background(), "pause") == nil
 }
 
 // ResumePrint resumes a paused print.
 func (c *PrinterMQTTClient) ResumePrint() bool {
-	if c.GetPrinterState() == states.GcodeStateRunning {
-		return true
+	return c.SendControlWithContext(context.Background(), "resume") == nil
+}
+
+// SendControlWithContext publishes a printer control within ctx.
+func (c *PrinterMQTTClient) SendControlWithContext(ctx context.Context, action string) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return c.publishCommand(map[string]any{
-		"print": map[string]any{
-			"command": "resume",
-		},
-	})
+	switch action {
+	case "pause", "resume", "stop":
+		if action == "pause" && c.GetPrinterState() == states.GcodeStatePause ||
+			action == "resume" && c.GetPrinterState() == states.GcodeStateRunning {
+			return nil
+		}
+		return c.publishCommandWithContext(ctx, map[string]any{"print": map[string]any{"command": action}})
+	case "home", "g28":
+		return c.sendGcodeLineWithContext(ctx, "G28")
+	case "light_on", "light_off":
+		return c.publishCommandWithContext(ctx, map[string]any{"system": map[string]any{"led_mode": strings.TrimPrefix(action, "light_")}})
+	default:
+		return fmt.Errorf("unsupported printer action %q", action)
+	}
 }
 
 // SkipObjects skips objects during printing.
@@ -1106,29 +1298,24 @@ func (c *PrinterMQTTClient) SetNozzleInfo(nozzleType printerinfo.NozzleType, noz
 
 // ProcessAMS processes AMS information from the data.
 func (c *PrinterMQTTClient) ProcessAMS() {
-	c.mu.RLock()
-	printData, ok := c.data["print"].(map[string]any)
-	c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	printData, _ := c.data["print"].(map[string]any)
+	amsInfo, _ := printData["ams"].(map[string]any)
+	c.amsHub = parseAMSHub(amsInfo)
+}
 
-	if !ok {
-		return
-	}
-
-	amsInfo, ok := printData["ams"].(map[string]any)
-	if !ok {
-		return
-	}
-
-	c.amsHub = ams.NewAMSHub()
+func parseAMSHub(amsInfo map[string]any) *ams.AMSHub {
+	hub := ams.NewAMSHub()
 
 	amsExistBits, ok := amsInfo["ams_exist_bits"].(string)
 	if !ok || amsExistBits == "0" {
-		return
+		return hub
 	}
 
 	amsUnits, ok := amsInfo["ams"].([]any)
 	if !ok {
-		return
+		return hub
 	}
 
 	for k, amsUnit := range amsUnits {
@@ -1195,14 +1382,34 @@ func (c *PrinterMQTTClient) ProcessAMS() {
 				}
 			}
 
-			c.amsHub.Set(id, amsUnit)
+			hub.Set(id, amsUnit)
 		}
 	}
+	return hub
 }
 
 // AMSHub returns the AMS hub.
 func (c *PrinterMQTTClient) AMSHub() *ams.AMSHub {
-	return c.amsHub
+	hub, _ := c.AMSSnapshot()
+	return hub
+}
+
+// AMSSnapshot returns the trays and their report timestamp together.
+func (c *PrinterMQTTClient) AMSSnapshot() (*ams.AMSHub, time.Time) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	hub := ams.NewAMSHub()
+	for id, unit := range c.amsHub.AMSHub {
+		copyUnit := ams.NewAMS(unit.Humidity, unit.Temperature)
+		for slot, tray := range unit.FilamentTrays {
+			copyTray := *tray
+			copyTray.Cols = slices.Clone(tray.Cols)
+			copyUnit.SetFilamentTray(slot, &copyTray)
+		}
+		hub.Set(id, copyUnit)
+	}
+	return hub, c.lastAMS
 }
 
 // VTTray gets the external spool filament tray.
@@ -1251,4 +1458,12 @@ func (c *PrinterMQTTClient) Reboot() bool {
 			"command": "reboot",
 		},
 	})
+}
+
+// LastAMSReport is the most recent report containing actual tray data.
+// Progress-only deltas do not refresh its timestamp.
+func (c *PrinterMQTTClient) LastAMSReport() time.Time {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lastAMS
 }

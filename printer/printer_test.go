@@ -1,6 +1,9 @@
 package printer
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/asfrm/bambusdk-go/filament"
@@ -21,6 +24,18 @@ func TestNewPrinter(t *testing.T) {
 
 	if p.Serial != "TEST123" {
 		t.Errorf("Expected Serial to be TEST123, got %s", p.Serial)
+	}
+}
+
+func TestCancelledSubmissionSkipsUploadAndStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	p := NewPrinter("127.0.0.1", "", "test")
+	// A cancelled upload must return before accessing the MQTT client.
+	p.MQTTClient = nil
+	path, err := p.SubmitPrintJobWithContext(ctx, strings.NewReader("3mf"), "test.3mf", 1, false, nil, false, "")
+	if path != "" || !errors.Is(err, context.Canceled) {
+		t.Fatalf("got path %q and error %v", path, err)
 	}
 }
 

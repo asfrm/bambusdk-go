@@ -5,14 +5,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/textproto"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jlaffaye/ftp"
 )
@@ -89,6 +94,21 @@ func WithFTPInsecureSkipVerify(insecure bool) FTPOption {
 	}
 }
 
+// WithDeviceTrust enables certificate and identity verification for FTPS.
+func WithDeviceTrust(roots *x509.CertPool, serverName string) FTPOption {
+	return func(c *PrinterFTPClient) {
+		c.tlsConfig.RootCAs = roots
+		if roots != nil {
+			c.tlsConfig.RootCAs = roots.Clone()
+		}
+		if serverName == "" {
+			serverName = c.serverIP
+		}
+		c.tlsConfig.ServerName = serverName
+		c.tlsConfig.InsecureSkipVerify = false
+	}
+}
+
 // NewPrinterFTPClient creates a new FTP client.
 func NewPrinterFTPClient(serverIP, accessCode string, user string, port int, opts ...FTPOption) *PrinterFTPClient {
 	if user == "" {
@@ -112,6 +132,9 @@ func NewPrinterFTPClient(serverIP, accessCode string, user string, port int, opt
 	// Apply options
 	for _, opt := range opts {
 		opt(c)
+	}
+	if c.tlsConfig.ServerName == "" {
+		c.tlsConfig.ServerName = serverIP
 	}
 
 	return c
@@ -185,38 +208,99 @@ func (c *PrinterFTPClient) withConnection(fn func(*ftp.ServerConn) error) error 
 // The filePath is sanitized to prevent path traversal attacks.
 // Data is streamed directly to the FTP server without buffering in memory.
 func (c *PrinterFTPClient) UploadFile(data io.Reader, filePath string) (string, error) {
-	return c.UploadFileWithContext(context.Background(), data, filePath)
+	safePath := sanitizePath(filePath)
+	if err := c.withConnection(func(client *ftp.ServerConn) error {
+		return client.Stor(safePath, data)
+	}); err != nil {
+		return "", fmt.Errorf("failed to upload file: %w", err)
+	}
+	return safePath, nil
 }
 
-// UploadFileWithContext uploads a file to the printer with context support.
-// The filePath is sanitized to prevent path traversal attacks.
-// Data is streamed directly to the FTP server without buffering in memory.
-// The context can be used to cancel the upload operation.
+// UploadFileWithContext streams a file over a dedicated FTPS connection.
+// Cancellation closes the control and data sockets. If data is an
+// io.ReadCloser, cancellation also closes it to interrupt a blocked Read.
 func (c *PrinterFTPClient) UploadFileWithContext(ctx context.Context, data io.Reader, filePath string) (string, error) {
-	// Sanitize the file path to prevent path traversal attacks
-	safePath := sanitizePath(filePath)
-
-	// Wrap reader with context-aware reader
-	wrappedData := &contextReader{reader: data, ctx: ctx}
-
-	err := c.withConnection(func(client *ftp.ServerConn) error {
-		infoLog.Printf("Uploading file: %s", safePath)
-
-		// Stream directly to FTP server without buffering in memory
-		err := client.Stor(safePath, wrappedData)
-		if err != nil {
-			return fmt.Errorf("failed to upload file: %w", err)
-		}
-
-		infoLog.Printf("File uploaded successfully: %s", safePath)
-		return nil
-	})
-
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	if closer, ok := data.(io.ReadCloser); ok {
+		stop := context.AfterFunc(ctx, func() { _ = closer.Close() })
+		defer stop()
+	}
+	safePath := sanitizePath(filePath)
+	connections, err := c.dialUpload(ctx, false)
+	var verifyErr *tls.CertificateVerificationError
+	if err != nil && ctx.Err() == nil && !errors.As(err, &verifyErr) {
+		connections, err = c.dialUpload(ctx, true)
+	}
+	if ctx.Err() != nil {
+		if connections != nil {
+			connections.close()
+		}
+		return "", ctx.Err()
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to connect to FTP server: %w", err)
+	}
+	defer connections.close()
 
+	if err := connections.client.Login(c.user, c.accessCode); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("failed to login to FTP server: %w", err)
+	}
+	err = connections.client.Stor(safePath, &contextReader{reader: data, ctx: ctx})
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to upload file: %w", err)
+	}
 	return safePath, nil
+}
+
+type uploadConnections struct {
+	client *ftp.ServerConn
+	close  func()
+}
+
+// The FTP dial hook supplies both the control and passive data sockets.
+// Explicit mode negotiates TLS on the control socket inside the FTP library.
+func (c *PrinterFTPClient) dialUpload(ctx context.Context, explicit bool) (*uploadConnections, error) {
+	var sockets []net.Conn
+	var stops []func() bool
+	closeSockets := func() {
+		for i, conn := range sockets {
+			stops[i]()
+			_ = conn.Close()
+		}
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	dial := func(network, address string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		isControl := len(sockets) == 0
+		sockets = append(sockets, conn)
+		stops = append(stops, context.AfterFunc(ctx, func() { _ = conn.Close() }))
+		if !isControl || !explicit {
+			return tls.Client(conn, c.tlsConfig), nil
+		}
+		return conn, nil
+	}
+	tlsOption := ftp.DialWithTLS(c.tlsConfig)
+	if explicit {
+		tlsOption = ftp.DialWithExplicitTLS(c.tlsConfig)
+	}
+	client, err := ftp.Dial(net.JoinHostPort(c.serverIP, strconv.Itoa(c.port)), tlsOption, ftp.DialWithDialFunc(dial))
+	if err != nil {
+		closeSockets()
+		return nil, err
+	}
+	return &uploadConnections{client: client, close: closeSockets}, nil
 }
 
 // contextReader wraps an io.Reader to check for context cancellation
